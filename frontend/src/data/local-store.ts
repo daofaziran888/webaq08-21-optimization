@@ -29,6 +29,14 @@ function readStorage(): Record<string, EntryRow[]> {
 
 let cache: Record<string, EntryRow[]> | null = null
 
+// 跨窗口同步：另一个标签页写入后，本窗口下一次读取重新解析 localStorage，
+// 保证双窗口办理时彼此能看到刚落盘的编目 / 补录结果。
+if (typeof window !== 'undefined' && window.addEventListener) {
+  window.addEventListener('storage', (event) => {
+    if (event.key === STORAGE_KEY) cache = null
+  })
+}
+
 export function allRows(): Record<string, EntryRow[]> {
   if (cache === null) {
     cache = readStorage()
@@ -56,4 +64,9 @@ export function resetRows(key: string): EntryRow[] {
 
 export function storageKey(): string {
   return STORAGE_KEY
+}
+
+/** 仅供测试：清空模块级缓存，下一次读取重新从 localStorage/种子数据加载。 */
+export function __resetStoreCache(): void {
+  cache = null
 }

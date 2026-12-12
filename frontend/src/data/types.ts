@@ -37,3 +37,30 @@ export type OverviewResult = {
   cards: { label: string; value: number }[]
   modules: { name: string; created: number; pending: number; abnormal: number }[]
 }
+
+/** 索引目录「交回补录」台账：一条空项对应一笔补录事项。 */
+export type SupplementDraft = {
+  id: number
+  indexId: number
+  year: string
+  issue: string
+  content: string
+  cataloguer: string
+  returnedBy: string
+  submittedBy: string
+  approved: boolean
+  status: '待补录' | '待复核送审' | '已送审'
+  createdAt: string
+  updatedAt: string
+}
+
+/** 暂缓交付的导出清单快照：内容在生成时固定，后续数据变化不影响旧文件。 */
+export type ExportSnapshot = {
+  id: number
+  module: string
+  filename: string
+  content: string
+  rowCount: number
+  filters: Record<string, string>
+  createdAt: string
+}

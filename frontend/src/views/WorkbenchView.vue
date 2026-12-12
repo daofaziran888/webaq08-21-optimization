@@ -12,8 +12,24 @@
         <button class="btn" data-testid="export" type="button" @click="exportRows">
           导出{{ meta.name }}清单
         </button>
+        <button v-if="isIndex" class="btn" data-testid="stage-export" type="button" @click="stageRows">
+          暂缓交付
+        </button>
       </div>
     </header>
+
+    <div v-if="isIndex" class="operator-bar">
+      <label>
+        <span>当前操作员（实际送审 / 交回署名）</span>
+        <input
+          v-model="operator"
+          data-testid="operator"
+          placeholder="填写编目员或复核员姓名"
+          @change="persistOperator"
+        />
+      </label>
+      <button class="btn ghost" type="button" data-testid="operator-apply" @click="persistOperator">应用署名</button>
+    </div>
 
     <div class="stat-row">
       <article v-for="item in stats" :key="item.label" class="stat-card">
@@ -46,51 +62,42 @@
     <form class="filter-bar" @submit.prevent="reload">
       <label v-for="field in filterFields" :key="field" class="filter-item">
         <span>{{ field }}</span>
-        <input v-model="filters[field]" :data-testid="`filter-${field}`" :placeholder="`按${field}检索`" />
+        <input v-model="draftFilters[field]" :data-testid="`filter-${field}`" :placeholder="`按${field}检索`" />
       </label>
       <button class="btn" data-testid="query" type="submit">查询</button>
       <button class="btn ghost" data-testid="reset" type="button" @click="resetFilters">重置条件</button>
     </form>
 
-    <div class="table-scroll"><table class="data-table">
-      <thead>
-        <tr>
-          <th v-for="column in meta.fields" :key="column">{{ column }}</th>
-          <th>当前状态</th>
-          <th>可执行动作</th>
-        </tr>
-      </thead>
-      <tbody>
-        <tr v-for="row in rows" :key="String(row.id)" :data-testid="`row-${row.id}`" :data-status="String(row.status)">
-          <td v-for="column in meta.fields" :key="column">{{ row[column] ?? '—' }}</td>
-          <td>{{ row.status }}</td>
-          <td class="row-actions">
-            <button
-              v-for="action in meta.actions"
-              :key="action"
-              class="link"
-              type="button"
-              :data-testid="`action-${row.id}-${action}`"
-              @click="runAction(action, row)"
-            >
-              {{ action }}
-            </button>
-          </td>
-        </tr>
-        <tr v-if="!rows.length">
-          <td :colspan="meta.fields.length + 2" class="empty-state">
-            暂无{{ meta.name }}数据，可先登记{{ meta.entity }}
-          </td>
-        </tr>
-      </tbody>
-    </table></div>
+    <VirtualTable
+      :rows="rows"
+      :columns="meta.fields"
+      :actions="meta.actions"
+      :action-provider="isIndex ? indexActionProvider : undefined"
+      :empty-text="`暂无${meta.name}数据，可先登记${meta.entity}`"
+      @action="handleAction"
+    />
+
+    <div v-if="isIndex && staged.length" class="staged-panel" data-testid="staged-panel">
+      <h4>暂缓交付的清单（旧文件内容固定，交付时不混入之后的改动）</h4>
+      <ul>
+        <li v-for="snapshot in staged" :key="snapshot.id" :data-testid="`staged-${snapshot.id}`">
+          <span>{{ snapshot.filename }} · {{ snapshot.rowCount }} 条 · 生成于 {{ formatTime(snapshot.createdAt) }}</span>
+          <button class="btn" type="button" :data-testid="`deliver-${snapshot.id}`" @click="deliver(snapshot.id)">
+            交付旧文件
+          </button>
+          <button class="btn ghost" type="button" :data-testid="`discard-${snapshot.id}`" @click="discard(snapshot.id)">
+            作废
+          </button>
+        </li>
+      </ul>
+    </div>
 
     <div v-if="showCreate" class="modal-backdrop" data-testid="create-modal">
       <form class="modal" @submit.prevent="submitCreate">
         <h3>登记{{ meta.entity }}</h3>
         <label v-for="field in meta.fields" :key="field" class="create-field">
           <span>{{ field }}</span>
-          <input v-model="createValues[field]" :data-testid="`create-${field}`" :required="meta.fields.slice(0, 3).includes(field)" />
+          <input v-model="createValues[field]" :data-testid="`create-${field}`" :required="requiredFields.includes(field)" />
         </label>
         <div class="page-actions">
           <button class="btn" type="button" @click="showCreate = false">取消</button>
@@ -110,39 +117,55 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 
+import VirtualTable, { type RowAction } from '@/components/VirtualTable.vue'
 import {
   createEntry,
+  deliverSnapshot,
+  discardSnapshot,
   downloadEntries,
+  fillSupplement,
   listEntries,
   moduleMeta,
+  returnForSupplement,
+  reviewerSubmitSupplement,
   runAction as applyAction,
+  stagedExports,
+  stageExport,
+  supplementFor,
 } from '@/api/local-service'
-import type { EntryRow } from '@/data/types'
+import { getOperator, setOperator } from '@/data/supplement-store'
+import type { EntryRow, ExportSnapshot } from '@/data/types'
+import { rowAvailability, REQUIRED_FIELDS } from '@/domain/catalog-index'
 import {
   canPublishAfterApproval,
   checkProofingBeforeApproval,
-  triggerArchiveAfterPublish,
-  checkReferencedRetractions,
   updatePublishAfterRetract,
+  checkReferencedRetractions,
   verifyApprovalChain,
-  getCrossModuleDashboard,
   syncArchiveCopiesFromDistribution,
   monthlyStatistics,
 } from '@/domain/cross-module'
 
 const props = defineProps<{ moduleKey: string }>()
 const meta = moduleMeta(props.moduleKey)
+const isIndex = props.moduleKey === 'index'
 const rows = ref<EntryRow[]>([])
 const total = ref(0)
 const errorMessage = ref('')
 const crossMessage = ref('')
-const filters = ref<Record<string, string>>({})
+// 输入框里的条件与「已查询」条件分离：未点查询的输入不会进入导出。
+const draftFilters = ref<Record<string, string>>({})
+const committedFilters = ref<Record<string, string>>({})
 const filterFields = meta.fields.slice(0, 3)
+const requiredFields = isIndex ? REQUIRED_FIELDS : meta.fields.slice(0, 3)
 const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
+const operator = ref(getOperator())
+const staged = ref<ExportSnapshot[]>([])
+
 const stats = computed(() => [
   { label: meta.metrics[0], value: total.value },
   { label: meta.metrics[1], value: rows.value.filter((row) => row.status === meta.statuses[1]).length },
@@ -370,18 +393,141 @@ const statusSummary = computed(() =>
   })),
 )
 
+function persistOperator() {
+  setOperator(operator.value)
+  crossMessage.value = `署名已应用：${operator.value || '（未署名）'}`
+}
+
+// ---- 索引目录行内工作流动作的可用性 ----
+function indexActionProvider(row: EntryRow): RowAction[] {
+  const draft = supplementFor(Number(row.id))
+  const availability = rowAvailability(row, draft)
+  const isDraft = row.status === '拟稿'
+  const isWithdrawn = row.status === '已撤回'
+  const reviewDraft = supplementFor(Number(row.id))
+  // 待复核送审只能由交回该事项的原复核员办理；署名不符时禁用。
+  const wrongReviewer =
+    availability.canReviewSubmit &&
+    Boolean(operator.value) &&
+    Boolean(reviewDraft?.returnedBy) &&
+    operator.value !== reviewDraft?.returnedBy
+  return [
+    { name: '编目', disabled: !isDraft, title: isDraft ? '' : '仅拟稿记录可以编目' },
+    {
+      name: '送交审读',
+      disabled: !availability.canSubmitReview,
+      title: availability.canSubmitReview ? '' : availability.reason,
+    },
+    {
+      name: '交回补录',
+      disabled: !availability.canReturn,
+      title: availability.canReturn ? '' : '仅待审读且收录内容为空的记录可以交回',
+    },
+    {
+      name: '补录并送审',
+      disabled: !availability.canSupplement,
+      title: availability.canSupplement ? '' : '只有待补录事项可以补录',
+    },
+    {
+      name: '确认补录',
+      disabled: !availability.canSupplement,
+      title: availability.canSupplement ? '' : '只有待补录事项可以确认补录',
+    },
+    {
+      name: '复核送审',
+      disabled: !availability.canReviewSubmit || wrongReviewer,
+      title: wrongReviewer
+        ? `该事项需由原复核员「${reviewDraft?.returnedBy}」送审`
+        : availability.canReviewSubmit
+          ? ''
+          : availability.reason || '只有待复核送审事项可以送审',
+    },
+    { name: '申请撤回', disabled: isWithdrawn, title: isWithdrawn ? '已撤回' : '' },
+  ]
+}
+
+async function handleAction(action: string, row: EntryRow) {
+  errorMessage.value = ''
+  try {
+    const id = Number(row.id)
+    if (action === '交回补录') {
+      const cataloguer = window.prompt('请输入负责接办的编目员', String(row['经手编辑'] ?? '编目员'))
+      if (cataloguer === null) return
+      const result = returnForSupplement(id, cataloguer, operator.value)
+      if (!result.ok) throw new Error(result.message)
+      crossMessage.value = result.message
+      await reload()
+      return
+    }
+    if (action === '补录并送审' || action === '确认补录') {
+      const content = window.prompt('请补录收录内容')
+      if (content === null) return
+      const result = fillSupplement(id, content, action === '补录并送审' ? 'submit' : 'confirm', operator.value)
+      if (!result.ok) throw new Error(result.message)
+      crossMessage.value = result.message
+      await reload()
+      return
+    }
+    if (action === '复核送审') {
+      const result = reviewerSubmitSupplement(id, operator.value)
+      if (!result.ok) throw new Error(result.message)
+      crossMessage.value = result.message
+      await reload()
+      return
+    }
+    const result = await applyAction(meta.key, id, action, operator.value)
+    if (!result.ok) throw new Error(result.message)
+    await reload()
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : '操作失败'
+  }
+}
+
 function resetFilters() {
-  filters.value = {}
+  draftFilters.value = {}
+  committedFilters.value = {}
   void reload()
 }
 
+// 导出始终按「已查询」的条件；输入框里尚未查询的内容不会进入清单。
 async function exportRows() {
   errorMessage.value = ''
   try {
-    await downloadEntries(meta.key, filters.value)
+    downloadEntries(meta.key, committedFilters.value)
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '导出失败'
   }
+}
+
+function stageRows() {
+  errorMessage.value = ''
+  try {
+    const { snapshot, rowCount } = stageExport(meta.key, committedFilters.value)
+    staged.value = stagedExports(meta.key)
+    crossMessage.value = `清单已暂缓交付：${snapshot.filename}（${rowCount} 条），交付前保留生成时内容`
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : '暂缓交付失败'
+  }
+}
+
+function deliver(id: number) {
+  const result = deliverSnapshot(id)
+  if (!result.ok) {
+    errorMessage.value = result.message
+    return
+  }
+  crossMessage.value = result.message
+  staged.value = stagedExports(meta.key)
+}
+
+function discard(id: number) {
+  discardSnapshot(id)
+  staged.value = stagedExports(meta.key)
+}
+
+function formatTime(value: string): string {
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString('zh-CN', { hour12: false })
 }
 
 function openCreate() {
@@ -405,30 +551,106 @@ async function submitCreate() {
   }
 }
 
-async function runAction(action: string, row: EntryRow) {
-  errorMessage.value = ''
-  try {
-    const result = await applyAction(meta.key, Number(row.id), action)
-    if (!result.ok) throw new Error(result.message)
-    await reload()
-  } catch (error) {
-    errorMessage.value = error instanceof Error ? error.message : '操作失败'
-  }
-}
-
 let requestNumber = 0
 async function reload() {
   const current = ++requestNumber
   errorMessage.value = ''
+  // 点「查询」后条件才生效；未查询的输入只留在输入框里。
+  committedFilters.value = { ...draftFilters.value }
   try {
-    const payload = await listEntries(meta.key, filters.value)
+    const payload = await listEntries(meta.key, committedFilters.value)
     if (current !== requestNumber) return
     rows.value = payload.items
     total.value = payload.total
+    if (isIndex) staged.value = stagedExports(meta.key)
   } catch (error) {
     if (current === requestNumber) errorMessage.value = error instanceof Error ? error.message : '业务列表读取失败'
   }
 }
 
-onMounted(reload)
+// 仅按「已查询条件」重读数据，不触碰输入框里尚未提交的内容（用于跨窗口同步）。
+async function reloadSilently() {
+  const current = ++requestNumber
+  try {
+    const payload = await listEntries(meta.key, committedFilters.value)
+    if (current !== requestNumber) return
+    rows.value = payload.items
+    total.value = payload.total
+    if (isIndex) staged.value = stagedExports(meta.key)
+  } catch {
+    // 跨窗口同步失败时保留当前视图，下次查询自然纠正。
+  }
+}
+
+const STORAGE_KEYS = [
+  'gazette-edit-desk:entries',
+  'gazette-edit-desk:index-supplements',
+  'gazette-edit-desk:export-snapshots',
+]
+function onStorage(event: StorageEvent) {
+  if (event.key && STORAGE_KEYS.includes(event.key)) {
+    void reloadSilently()
+  }
+}
+
+onMounted(() => {
+  void reload()
+  window.addEventListener('storage', onStorage)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('storage', onStorage)
+})
 </script>
+
+<style scoped>
+.operator-bar {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 14px;
+  margin-bottom: 12px;
+}
+.operator-bar span {
+  display: block;
+  font-size: 12px;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+.operator-bar input {
+  font: inherit;
+  border: 1px solid #9eafa4;
+  border-radius: 6px;
+  padding: 8px;
+  min-width: 220px;
+}
+.staged-panel {
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 16px;
+  margin-top: 10px;
+}
+.staged-panel h4 {
+  margin: 0 0 8px;
+  font-size: 14px;
+}
+.staged-panel ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.staged-panel li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+</style>
